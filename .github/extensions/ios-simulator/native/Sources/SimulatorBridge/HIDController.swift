@@ -67,6 +67,16 @@ final class HIDController {
             try pressLegacyButton(code: 0)
         case "lock", "power":
             try pressLegacyButton(code: 1)
+        case "side", "side_button":
+            try pressLegacyButton(code: 0xbb8)
+        case "siri":
+            try pressLegacyButton(code: 0x400002)
+        case "apple_pay":
+            try pressLegacyButton(code: 0x1f4)
+        case "volume_up":
+            try pressConsumerUsage(0xE9)
+        case "volume_down":
+            try pressConsumerUsage(0xEA)
         default:
             throw BridgeError(code: "unsupported_button", message: "Unsupported simulator hardware button: \(button)")
         }
@@ -192,6 +202,13 @@ final class HIDController {
             throw BridgeError(code: "hid_message_failed", message: "SimulatorKit failed to build a HID message.")
         }
         try send(message)
+    }
+
+    private func pressConsumerUsage(_ usage: UInt32) throws {
+        let consumer = HIDUsage(page: 0x0C, usage: usage)
+        try sendHID(usage: consumer, operation: 1)
+        usleep(80_000)
+        try sendHID(usage: consumer, operation: 2)
     }
 
     private func pressLegacyButton(code: UInt32) throws {

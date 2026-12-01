@@ -1,7 +1,8 @@
 import { AppError } from "./errors.mjs";
 
 export class InputDispatcher {
-    constructor({ state, nativeBridge, ensureBooted, screenSize }) {
+    constructor({ state, nativeBridge, ensureBooted, screenSize, pasteText = null }) {
+        this.pasteText = pasteText;
         this.state = state;
         this.nativeBridge = nativeBridge;
         this.ensureBooted = ensureBooted;
@@ -138,6 +139,11 @@ export class InputDispatcher {
 
     async sendText(input) {
         await this.ensureInputReady(input.udid);
+        // HID typing covers ASCII; anything else goes through the pasteboard.
+        if (this.pasteText && /[^\x09\x0a\x20-\x7e]/.test(input.text)) {
+            await this.pasteText(input.udid, input.text);
+            return { udid: input.udid, sent: true, kind: "text", characters: [...input.text].length, via: "paste" };
+        }
         return await this.nativeBridge.send("sendText", {
             udid: input.udid,
             text: input.text,

@@ -2,13 +2,11 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { AppError } from "./errors.mjs";
 import { nowIso, timestampName } from "./device-model.mjs";
-import {
-    parsePngDimensions,
-    screenshotPngBuffer,
-} from "./simctl.mjs";
+import * as simctl from "./simctl.mjs";
 
 export class ScreenService {
-    constructor({ state, nativeBridge, artifactsRoot, ensureBooted }) {
+    constructor({ state, nativeBridge, artifactsRoot, ensureBooted, simctlApi = simctl }) {
+        this.simctl = simctlApi;
         this.state = state;
         this.nativeBridge = nativeBridge;
         this.artifactsRoot = artifactsRoot;
@@ -25,8 +23,8 @@ export class ScreenService {
         const dir = path.join(artifactsRoot, udid);
         await mkdir(dir, { recursive: true });
         const filePath = path.join(dir, `capture-${timestampName()}.png`);
-        const image = await screenshotPngBuffer(udid);
-        const size = parsePngDimensions(image);
+        const image = await this.simctl.screenshotPngBuffer(udid);
+        const size = this.simctl.parsePngDimensions(image);
         this.state.updateScreenMetrics(udid, size, "screenshot");
         await writeFile(filePath, image);
 
@@ -43,14 +41,14 @@ export class ScreenService {
 
     async getFramePng(udid) {
         await this.ensureBooted(udid);
-        const image = await screenshotPngBuffer(udid);
-        this.state.updateScreenMetrics(udid, parsePngDimensions(image), "screenshot");
+        const image = await this.simctl.screenshotPngBuffer(udid);
+        this.state.updateScreenMetrics(udid, this.simctl.parsePngDimensions(image), "screenshot");
         return image;
     }
 
     async refreshScreenMetrics(udid) {
-        const image = await screenshotPngBuffer(udid);
-        return this.state.updateScreenMetrics(udid, parsePngDimensions(image), "screenshot");
+        const image = await this.simctl.screenshotPngBuffer(udid);
+        return this.state.updateScreenMetrics(udid, this.simctl.parsePngDimensions(image), "screenshot");
     }
 
     async createMjpegStream({ udid, fps, resolution }) {
@@ -70,7 +68,7 @@ export class ScreenService {
     }
 
     async screenSize(udid) {
-        const image = await screenshotPngBuffer(udid);
-        return parsePngDimensions(image);
+        const image = await this.simctl.screenshotPngBuffer(udid);
+        return this.simctl.parsePngDimensions(image);
     }
 }

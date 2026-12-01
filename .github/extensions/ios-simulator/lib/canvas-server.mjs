@@ -135,6 +135,10 @@ export async function createCanvasServer({
             if (!state.lease?.active && !state.controlPending) {
                 acceptingManualInput = true;
             }
+            if (state.state !== "Booted" && state.state !== "Booting") {
+                // Never keep an encoder running for a device that is gone.
+                stopStreams();
+            }
             writeStateEvent();
         });
         unregisterManualInputStop = manager.registerManualInputStop(udid, stopManualInput);
@@ -207,10 +211,7 @@ export async function createCanvasServer({
         await stopManualTouches();
     }
 
-    function stopActiveConnections({ blockManualInput = false } = {}) {
-        if (blockManualInput) {
-            acceptingManualInput = false;
-        }
+    function stopStreams() {
         streamGeneration += 1;
         for (const child of streamChildren) {
             if (!child.killed) {
@@ -219,6 +220,13 @@ export async function createCanvasServer({
         }
         streamChildren.clear();
         activeStreamChild = null;
+    }
+
+    function stopActiveConnections({ blockManualInput = false } = {}) {
+        if (blockManualInput) {
+            acceptingManualInput = false;
+        }
+        stopStreams();
         return blockManualInput ? stopManualInput() : stopManualTouches();
     }
 
@@ -325,6 +333,11 @@ export async function createCanvasServer({
                 }
                 activeStreamChild = child;
                 streamChildren.add(child);
+                // The canvas only streams while it is visible, so a live stream means someone is
+                // watching; that keeps the device from being shut down as unattended.
+                manager.activity(udid);
+                const viewing = setInterval(() => manager.activity(udid), 30_000);
+                child.once("exit", () => clearInterval(viewing));
                 res.statusCode = 200;
                 res.setHeader(
                     "Content-Type",

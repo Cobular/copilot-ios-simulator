@@ -370,8 +370,21 @@ function streamUrl() {
     return apiUrl(`api/stream.mjpeg?fps=${fps}&resolution=${resolution}&r=${streamRevision}`);
 }
 
+function pauseStream() {
+    activeStreamKey = "";
+    h264Stream.stop();
+    if (elements.screen.src !== noImageDataUrl) {
+        elements.screen.src = noImageDataUrl;
+    }
+}
+
 function ensureStream() {
     if (screenError) {
+        return;
+    }
+    // A hidden canvas has no viewer: drop the stream so the encoder process exits.
+    if (document.visibilityState === "hidden") {
+        pauseStream();
         return;
     }
     if (!state || state.state !== "Booted") {
@@ -579,6 +592,16 @@ function startLeaseTicker() {
     }, 1000);
 }
 
+function bindVisibility() {
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") {
+            pauseStream();
+        } else {
+            reconnectStream();
+        }
+    });
+}
+
 function bindResize() {
     if ("ResizeObserver" in window) {
         const observer = new ResizeObserver(() => {
@@ -650,6 +673,7 @@ async function init() {
         inputController.bind();
         bindScreenStatus();
         bindResize();
+        bindVisibility();
         await loadState();
         await devicePicker.refresh();
         connectEvents();

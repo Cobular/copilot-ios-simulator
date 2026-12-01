@@ -1,12 +1,42 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { access, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { AppError } from "./errors.mjs";
+import { runCommand, signalProcess } from "./process-utils.mjs";
+
+const COMMAND_TIMEOUT_MS = 60_000;
+const STALE_BUILD_MS = 14 * 24 * 60 * 60_000;
+const BUILD_TIMEOUT_MS = 15 * 60_000;
+
+function defaultBuildCacheRoot() {
+    return process.env.IOS_SIMULATOR_BUILD_CACHE || path.join(os.homedir(), "Library", "Caches", "copilot-ios-simulator", "bridge");
+}
+
+async function sourceHash(nativeRoot) {
+    const hash = createHash("sha256");
+    hash.update(process.arch);
+    const files = ["Package.swift"];
+    const sourcesDir = path.join(nativeRoot, "Sources", "SimulatorBridge");
+    for (const name of (await readdir(sourcesDir)).filter((file) => file.endsWith(".swift")).sort()) {
+        files.push(path.join("Sources", "SimulatorBridge", name));
+    }
+    for (const file of files) {
+        hash.update(file);
+        hash.update(await readFile(path.join(nativeRoot, file)));
+    }
+    return hash.digest("hex").slice(0, 16);
+}
 
 export class NativeBridge {
-    constructor({ nativeRoot }) {
+    constructor({ nativeRoot, buildCacheRoot = defaultBuildCacheRoot(), registerChild = null }) {
         this.nativeRoot = nativeRoot;
-        this.executablePath = path.join(nativeRoot, ".build", "debug", "SimulatorBridge");
+        this.buildCacheRoot = buildCacheRoot;
+        this.registerChild = registerChild;
+        this.executablePath = null;
+        this.buildPromise = null;
         this.child = null;
         this.nextId = 1;
         this.pending = new Map();
@@ -15,17 +45,69 @@ export class NativeBridge {
         this.startPromise = null;
     }
 
-    async ensureBuilt() {
-        const child = spawn("swift", ["build", "--package-path", this.nativeRoot], {
-            stdio: ["ignore", "pipe", "pipe"],
-        });
+    setChildRegistrar(registerChild) {
+        this.registerChild = registerChild;
+    }
 
-        const stderrChunks = [];
-        child.stderr.on("data", (chunk) => stderrChunks.push(chunk));
-        const [code] = await once(child, "close");
-        if (code !== 0) {
-            const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
-            throw new AppError("native_build_failed", stderr || `swift build exited with code ${code}`, 500);
+    /**
+     * Builds the Swift helper once per source revision into a shared cache, so sessions and
+     * extension reloads reuse one binary instead of running `swift build` on every start.
+     */
+    ensureBuilt() {
+        this.buildPromise ??= this.build().catch((error) => {
+            this.buildPromise = null;
+            throw error;
+        });
+        return this.buildPromise;
+    }
+
+    async build() {
+        const hash = await sourceHash(this.nativeRoot);
+        const scratchPath = path.join(this.buildCacheRoot, hash);
+        const executable = path.join(scratchPath, "debug", "SimulatorBridge");
+        const stamp = path.join(scratchPath, "build.stamp");
+        const cached = await access(stamp)
+            .then(() => access(executable))
+            .then(() => true)
+            .catch(() => false);
+        if (!cached) {
+            await mkdir(scratchPath, { recursive: true });
+            try {
+                await runCommand("swift", ["build", "--package-path", this.nativeRoot, "--scratch-path", scratchPath], {
+                    timeoutMs: BUILD_TIMEOUT_MS,
+                    errorCode: "native_build_failed",
+                });
+            } catch (error) {
+                const detail = error.details?.stderr?.trim() || error.details?.stdout?.trim() || error.message;
+                throw new AppError("native_build_failed", detail, 500);
+            }
+            await writeFile(stamp, `${new Date().toISOString()}\n`, "utf8");
+            await this.pruneStaleBuilds(hash);
+        } else {
+            const now = new Date();
+            await utimes(stamp, now, now).catch(() => {});
+        }
+        this.executablePath = executable;
+        return executable;
+    }
+
+    /**
+     * Each source revision gets its own build directory. Remove ones no extension has used for a
+     * while; a running process keeps its (unlinked) binary regardless.
+     */
+    async pruneStaleBuilds(currentHash) {
+        const entries = await readdir(this.buildCacheRoot).catch(() => []);
+        for (const entry of entries) {
+            if (entry === currentHash) {
+                continue;
+            }
+            const dir = path.join(this.buildCacheRoot, entry);
+            const used = await stat(path.join(dir, "build.stamp"))
+                .then((info) => info.mtimeMs)
+                .catch(() => stat(dir).then((info) => info.mtimeMs).catch(() => 0));
+            if (Date.now() - used > STALE_BUILD_MS) {
+                await rm(dir, { recursive: true, force: true }).catch(() => {});
+            }
         }
     }
 
@@ -47,15 +129,17 @@ export class NativeBridge {
     }
 
     async startProcess() {
-        await this.ensureBuilt();
-        const child = spawn(this.executablePath, [], {
+        const executable = await this.ensureBuilt();
+        const child = spawn(executable, [], {
             cwd: this.nativeRoot,
             stdio: ["pipe", "pipe", "pipe"],
         });
         this.child = child;
         this.stdoutBuffer = "";
         this.stderrBuffer = "";
+        this.registerChild?.(child, { kind: "bridge", persist: false });
 
+        child.stdin.on("error", () => {});
         child.stdout.on("data", (chunk) => this.handleStdout(chunk));
         child.stderr.on("data", (chunk) => {
             this.stderrBuffer += chunk.toString("utf8");
@@ -64,9 +148,11 @@ export class NativeBridge {
             }
         });
         child.on("exit", (code, signal) => {
+            if (this.child === child) {
+                this.child = null;
+            }
             const pending = Array.from(this.pending.values());
             this.pending.clear();
-            this.child = null;
             for (const entry of pending) {
                 entry.reject(
                     new AppError(
@@ -99,7 +185,7 @@ export class NativeBridge {
         try {
             payload = JSON.parse(line);
         } catch {
-            throw new AppError("native_protocol_invalid", `Native bridge emitted invalid JSON: ${line}`, 502);
+            return;
         }
 
         const entry = this.pending.get(payload.id);
@@ -122,16 +208,20 @@ export class NativeBridge {
         }
     }
 
-    async send(method, params = {}) {
+    async send(method, params = {}, { timeoutMs = COMMAND_TIMEOUT_MS } = {}) {
         await this.start();
         const id = `native-${this.nextId++}`;
         const payload = `${JSON.stringify({ id, method, params })}\n`;
+        const child = this.child;
 
         return await new Promise((resolve, reject) => {
             const timeout = setTimeout(() => {
                 this.pending.delete(id);
+                // The bridge handles one command at a time; a wedged command would block every
+                // later one, so replace the process.
+                void this.stop();
                 reject(new AppError("native_bridge_timeout", `Native bridge command timed out: ${method}`, 504));
-            }, 240_000);
+            }, timeoutMs);
 
             this.pending.set(id, {
                 resolve: (value) => {
@@ -144,7 +234,7 @@ export class NativeBridge {
                 },
             });
 
-            this.child.stdin.write(payload, "utf8", (error) => {
+            child.stdin.write(payload, "utf8", (error) => {
                 if (error) {
                     clearTimeout(timeout);
                     this.pending.delete(id);
@@ -168,26 +258,16 @@ export class NativeBridge {
         });
     }
 
-    async createMjpegStream({ udid, fps, resolution }) {
-        await this.ensureBuilt();
+    async createStream(mode, { udid, fps, resolution }) {
+        const executable = await this.ensureBuilt();
         const normalizedFps = fps === 60 ? 60 : 30;
         const normalizedResolution = resolution === 25 || resolution === 50 ? resolution : 100;
         const child = spawn(
-            this.executablePath,
-            [
-                "stream-mjpeg",
-                "--udid",
-                udid,
-                "--fps",
-                String(normalizedFps),
-                "--resolution",
-                String(normalizedResolution),
-            ],
-            {
-                cwd: this.nativeRoot,
-                stdio: ["ignore", "pipe", "pipe"],
-            },
+            executable,
+            [mode, "--udid", udid, "--fps", String(normalizedFps), "--resolution", String(normalizedResolution)],
+            { cwd: this.nativeRoot, stdio: ["ignore", "pipe", "pipe"] },
         );
+        this.registerChild?.(child, { kind: "stream", udid, persist: false });
 
         let stderr = "";
         child.stderr.on("data", (chunk) => {
@@ -201,37 +281,27 @@ export class NativeBridge {
         return child;
     }
 
-    async createH264Stream({ udid, fps, resolution }) {
-        await this.ensureBuilt();
-        const normalizedFps = fps === 60 ? 60 : 30;
-        const normalizedResolution = resolution === 25 || resolution === 50 ? resolution : 100;
-        const child = spawn(
-            this.executablePath,
-            [
-                "stream-h264",
-                "--udid",
-                udid,
-                "--fps",
-                String(normalizedFps),
-                "--resolution",
-                String(normalizedResolution),
-            ],
-            {
-                cwd: this.nativeRoot,
-                stdio: ["ignore", "pipe", "pipe"],
-            },
-        );
+    createMjpegStream(options) {
+        return this.createStream("stream-mjpeg", options);
+    }
 
-        let stderr = "";
-        child.stderr.on("data", (chunk) => {
-            stderr += chunk.toString("utf8");
-            if (stderr.length > 8_192) {
-                stderr = stderr.slice(-8_192);
-            }
-        });
+    createH264Stream(options) {
+        return this.createStream("stream-h264", options);
+    }
 
-        child.stderrText = () => stderr.trim();
-        return child;
+    async watchdogCommand({ stateDir, ownerId, ownerPid, ownerStartTime, graceSeconds, idleSeconds }) {
+        const executable = await this.ensureBuilt();
+        const args = ["watchdog", "--state-dir", stateDir, "--owner-id", ownerId, "--owner-pid", String(ownerPid)];
+        if (ownerStartTime) {
+            args.push("--owner-start", ownerStartTime);
+        }
+        if (graceSeconds) {
+            args.push("--grace", String(graceSeconds));
+        }
+        if (idleSeconds) {
+            args.push("--idle", String(idleSeconds));
+        }
+        return { executable, args };
     }
 
     async stop() {
@@ -243,9 +313,12 @@ export class NativeBridge {
         this.child = null;
         child.stdin.end();
         child.kill("SIGTERM");
-        await Promise.race([
-            once(child, "close"),
-            new Promise((resolve) => setTimeout(resolve, 2_000)),
+        const exited = await Promise.race([
+            once(child, "close").then(() => true),
+            new Promise((resolve) => setTimeout(() => resolve(false), 2_000)),
         ]);
+        if (!exited) {
+            signalProcess(child.pid, "SIGKILL");
+        }
     }
 }

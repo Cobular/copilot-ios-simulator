@@ -1,17 +1,52 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CanvasError, createCanvas, joinSession } from "@github/copilot-sdk/extension";
+import { CanvasError, createCanvas, joinSession } from "@microsoft/copilot-sdk/extension";
+import { AgentTools } from "./lib/agent-tools.mjs";
 import { CanvasBindingStore } from "./lib/canvas-binding-store.mjs";
 import { createCanvasServer } from "./lib/canvas-server.mjs";
 import { DeviceSessionManager } from "./lib/device-session-manager.mjs";
 import { AppError } from "./lib/errors.mjs";
+import { Lifecycle, lifecycleConfigFromEnv } from "./lib/lifecycle.mjs";
+import { OwnershipLedger } from "./lib/ownership-ledger.mjs";
+import { listProcesses } from "./lib/process-utils.mjs";
 import { actionSchemas, openInputSchema } from "./lib/schemas.mjs";
+import * as simctl from "./lib/simctl.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webRoot = path.join(__dirname, "web");
 const instances = new Map();
 const manager = new DeviceSessionManager({ nativeRoot: path.join(__dirname, "native") });
 let canvasBindings = null;
+let extensionFilesRoot = null;
+
+// stdout carries JSON-RPC; diagnostics go to stderr, which lands in the extension log.
+function log(message) {
+    process.stderr.write(`[ios-simulator] ${message}\n`);
+}
+
+const lifecycleConfig = lifecycleConfigFromEnv();
+const lifecycle = new Lifecycle({
+    ledger: new OwnershipLedger(),
+    sessionId: process.env.SESSION_ID ?? null,
+    log,
+    config: lifecycleConfig,
+    deps: {
+        listDevices: simctl.listDevices,
+        listProcesses,
+        launchdSimIdentity: simctl.launchdSimIdentity,
+        forceShutdownDevice: simctl.forceShutdownDevice,
+        spawnWatchdog: async (options) => {
+            const { executable, args } = await manager.nativeBridge.watchdogCommand({
+                ...options,
+                graceSeconds: Math.round(lifecycleConfig.crashGraceMs / 1000),
+                idleSeconds: Math.round(lifecycleConfig.idleMs / 1000),
+            });
+            return Lifecycle.spawnDetached(executable, args);
+        },
+    },
+});
+manager.setLifecycle(lifecycle);
+await lifecycle.start();
 
 function toCanvasError(error) {
     if (error instanceof CanvasError) {
@@ -154,6 +189,30 @@ function shortUdid(udid) {
 function canvasTitleForDevice(device, udid) {
     return device?.name || `iOS Simulator ${shortUdid(udid)}`;
 }
+
+/**
+ * Opens the live pane for a device the agent attached to, unless one is already showing it.
+ * Fire-and-forget: the runtime calls back into this extension's `open` to create the panel.
+ */
+function openPaneForAgent(udid) {
+    const canvasRpc = copilotSession?.rpc?.canvas;
+    if (!canvasRpc?.open || openCanvases().some((canvasInstance) => openCanvasInputMatchesUdid(canvasInstance, udid))) {
+        return;
+    }
+    queueMicrotask(() => {
+        void canvasRpc
+            .open({ canvasId: "ios-simulator", instanceId: deviceInstanceId(udid), input: { udid, autoBoot: false } })
+            .catch((error) => log(`Failed to open the iOS Simulator pane: ${error.message ?? String(error)}`));
+    });
+}
+
+const agentTools = new AgentTools({
+    manager,
+    lifecycle,
+    openPane: openPaneForAgent,
+    artifactsRoot: () => extensionFilesRoot,
+    log,
+});
 
 function leasedAction({ name, description, inputSchema, operation, run }) {
     return {
@@ -407,18 +466,23 @@ const canvas = createCanvas({
 
 let copilotSession;
 copilotSession = await joinSession({
-    canvases: [canvas],
+    canvases: { definitions: [canvas] },
+    tools: { definitions: agentTools.definitions() },
 });
 
 const workspacePath = copilotSession.workspacePath;
+lifecycle.workspacePath = workspacePath ?? null;
 if (workspacePath) {
-    const extensionFilesRoot = path.join(workspacePath, "files", "ios-simulator");
+    extensionFilesRoot = path.join(workspacePath, "files", "ios-simulator");
     canvasBindings = new CanvasBindingStore(path.join(extensionFilesRoot, "canvas-bindings"));
     manager.setArtifactsRoot(extensionFilesRoot);
 }
-await copilotSession.log("iOS Simulator extension loaded.");
 
+// The session was archived, deleted or the app quit: shut down the simulators this session
+// booted that no other session is using, then stop helpers. A plain extension reload does not
+// emit this; the watchdog's grace period lets the reloaded extension keep its devices.
 copilotSession.on("session.shutdown", async () => {
+    await lifecycle.endSession().catch((error) => log(`Session-end simulator cleanup failed: ${error.message}`));
     const closes = Array.from(instances.keys()).map((instanceId) => closeInstance(instanceId));
     await Promise.allSettled(closes);
     await manager.dispose();

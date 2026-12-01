@@ -4,6 +4,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { AppError } from "./errors.mjs";
 import { nowIso, timestampName } from "./device-model.mjs";
+import { signalProcess } from "./process-utils.mjs";
+import { resolveSimctlPath } from "./simctl.mjs";
 
 const RECORDING_START_TIMEOUT_MS = 15_000;
 const RECORDING_STOP_TIMEOUT_MS = 15_000;
@@ -11,7 +13,8 @@ const COMPLETED_RECORDING_LIMIT = 32;
 const COMPLETED_RECORDING_TTL_MS = 15 * 60_000;
 
 export class VideoRecordingService {
-    constructor({ state, artifactsRoot, ensureBooted }) {
+    constructor({ state, artifactsRoot, ensureBooted, registerChild = null }) {
+        this.registerChild = registerChild;
         this.state = state;
         this.artifactsRoot = artifactsRoot;
         this.ensureBooted = ensureBooted;
@@ -19,7 +22,11 @@ export class VideoRecordingService {
         this.completed = new Map();
     }
 
-    async start({ udid, leaseId, maxDurationSeconds }) {
+    /**
+     * Starts recording. With a `leaseId` the recording ends when that control lease ends; without
+     * one (agent tool recordings) it runs until stopped, the device shuts down, or the time limit.
+     */
+    async start({ udid, leaseId = null, maxDurationSeconds }) {
         if (this.active.has(udid)) {
             throw new AppError("recording_active", "A video recording is already active for this simulator.", 409);
         }
@@ -54,26 +61,34 @@ export class VideoRecordingService {
             if (recording.cancelled) {
                 throw new AppError("recording_cancelled", "Video recording was cancelled before it started.", 409);
             }
-            this.state.assertLease({ udid, leaseId });
+            if (leaseId) {
+                this.state.assertLease({ udid, leaseId });
+            }
 
             recording.artifactPath = path.join(dir, `recording-${timestampName()}.mov`);
             recording.startedAt = nowIso();
+            // Own process group, recorded in the ownership ledger: if this extension dies, the
+            // watchdog sends SIGINT so the movie is finalized instead of left truncated.
             recording.child = spawn(
-                "xcrun",
-                ["simctl", "io", udid, "recordVideo", "--codec=h264", "--force", recording.artifactPath],
-                { stdio: ["ignore", "ignore", "pipe"] },
+                await resolveSimctlPath(),
+                ["io", udid, "recordVideo", "--codec=h264", "--force", recording.artifactPath],
+                { stdio: ["ignore", "ignore", "pipe"], detached: true },
             );
+            this.registerChild?.(recording.child, { kind: "recorder", udid, signal: "SIGINT", group: true });
             recording.child.stderr.on("data", (chunk) => {
                 recording.stderr = `${recording.stderr}${chunk}`.slice(-16_384);
             });
             recording.unsubscribe = this.state.subscribe(udid, (snapshot) => {
-                if (!snapshot.lease?.active || snapshot.lease.leaseId !== leaseId) {
-                    void this.finish(recording, "lease-ended").catch((error) => {
+                const leaseEnded = leaseId && (!snapshot.lease?.active || snapshot.lease.leaseId !== leaseId);
+                if (leaseEnded || snapshot.state !== "Booted") {
+                    void this.finish(recording, leaseEnded ? "lease-ended" : "device-shutdown").catch((error) => {
                         recording.cleanupError = error;
                     });
                 }
             });
-            this.state.assertLease({ udid, leaseId });
+            if (leaseId) {
+                this.state.assertLease({ udid, leaseId });
+            }
 
             await this.waitUntilStarted(recording);
 
@@ -98,7 +113,7 @@ export class VideoRecordingService {
         }
     }
 
-    async stop({ udid, leaseId, recordingId }) {
+    async stop({ udid, leaseId = null, recordingId }) {
         const active = this.active.get(udid);
         if (active && active.leaseId === leaseId && active.recordingId === recordingId) {
             return await this.finish(active, "requested");
@@ -111,6 +126,13 @@ export class VideoRecordingService {
         }
         this.completed.delete(recordingId);
         return completed.metadata;
+    }
+
+    async stopForDevice(udid, reason) {
+        const active = this.active.get(udid);
+        if (active?.child) {
+            await this.finish(active, reason).catch(() => {});
+        }
     }
 
     async stopAll() {
@@ -211,7 +233,7 @@ export class VideoRecordingService {
         clearTimeout(recording.timeout);
         recording.unsubscribe?.();
         if (recording.child.exitCode === null && recording.child.signalCode === null) {
-            recording.child.kill("SIGINT");
+            signalProcess(recording.child.pid, "SIGINT", { group: true });
         }
 
         let exit;
@@ -254,7 +276,7 @@ export class VideoRecordingService {
             stopReason: reason,
             recording: false,
         };
-        if (reason === "lease-ended" || reason === "timeout") {
+        if (reason !== "requested") {
             this.rememberCompleted(recording, metadata);
         }
         return metadata;
@@ -288,7 +310,9 @@ export class VideoRecordingService {
         }
         return new Promise((resolve, reject) => {
             const timeout = setTimeout(() => {
-                recording.child.kill("SIGTERM");
+                signalProcess(recording.child.pid, "SIGTERM", { group: true });
+                const kill = setTimeout(() => signalProcess(recording.child.pid, "SIGKILL", { group: true }), 3_000);
+                kill.unref?.();
                 reject(new AppError("recording_stop_timeout", "Timed out finalizing video recording.", 504));
             }, RECORDING_STOP_TIMEOUT_MS);
             recording.child.once("exit", (code, signal) => {

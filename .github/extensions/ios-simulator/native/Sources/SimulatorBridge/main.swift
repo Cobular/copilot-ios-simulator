@@ -38,6 +38,28 @@ func streamArgument(_ name: String, default fallback: String? = nil) -> String? 
     return fallback
 }
 
+if CommandLine.arguments.dropFirst().first == "watchdog" {
+    guard let stateDir = streamArgument("--state-dir"),
+          let ownerId = streamArgument("--owner-id"),
+          let ownerPid = Int32(streamArgument("--owner-pid") ?? "")
+    else {
+        writeDiagnosticError("invalid_params", "watchdog requires --state-dir, --owner-id and --owner-pid.")
+        exit(2)
+    }
+    Watchdog.run(
+        stateDir: stateDir,
+        ownerId: ownerId,
+        ownerPid: ownerPid,
+        ownerStart: streamArgument("--owner-start"),
+        crashGraceSeconds: Double(streamArgument("--grace", default: "45") ?? "45") ?? 45,
+        idleSeconds: Double(streamArgument("--idle", default: "600") ?? "600") ?? 600
+    )
+}
+
+// Bridge and stream processes belong to one extension process. If it dies without closing our
+// pipes (SIGKILL, crash), we are reparented; exit instead of encoding frames for nobody.
+ProcessProbe.exitWhenOrphaned()
+
 if CommandLine.arguments.dropFirst().first == "stream-mjpeg" || CommandLine.arguments.dropFirst().first == "stream-h264" {
     do {
         let mode = CommandLine.arguments.dropFirst().first ?? "stream-mjpeg"
