@@ -19,6 +19,8 @@ struct XcodeProbe {
         ]
         let simulatorKitCandidates = [
             developerDir + "/Library/PrivateFrameworks/SimulatorKit.framework/SimulatorKit",
+            // Xcode 27 moved SimulatorKit to Contents/SharedFrameworks.
+            developerDir + "/../SharedFrameworks/SimulatorKit.framework/SimulatorKit",
         ]
         let fileManager = FileManager.default
 
