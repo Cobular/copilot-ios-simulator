@@ -176,7 +176,33 @@ export async function bootDevice(udid, { bootTimeoutMs = TIMEOUTS.bootStatus } =
         }
         throw error;
     }
+    await waitForSpringBoard(udid);
     return { alreadyRunning };
+}
+
+/**
+ * `bootstatus` returns before the home screen exists; on a cold boot SpringBoard can take another
+ * half minute. It records its pid as the state of this notification once startup finishes.
+ */
+export async function waitForSpringBoard(udid, { timeoutMs = 120_000 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        let state;
+        try {
+            const { stdout } = await simctl(["spawn", udid, "notifyutil", "-g", "com.apple.springboard.finishedstartup"], {
+                timeoutMs: 15_000,
+            });
+            state = Number(stdout.trim().split(/\s+/).at(-1));
+        } catch {
+            // Not an iOS runtime, or notifyutil is unavailable: nothing more to wait for.
+            return false;
+        }
+        if (Number.isFinite(state) && state !== 0) {
+            return true;
+        }
+        await sleep(1_000);
+    }
+    return false;
 }
 
 export async function shutdownDevice(udid, { timeoutMs = TIMEOUTS.shutdown } = {}) {
